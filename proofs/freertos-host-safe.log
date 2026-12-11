@@ -1,0 +1,7 @@
+# SAFE build (shipping guard present) -- host run
+$ ./dmrDataVulnDemoTest
+# SAFE build (shipping code): the bounds guard is present.
+# Expect dmrDataRxBurst() to reject the overflowing block 26 with RX_ERROR.
+# buffer = dmrDataRxPacket.data[612], block = 24 bytes, header declares 60 blocks
+PASS: SAFE build rejected the overflowing block 26 with RX_ERROR; no OOB write.
+exit=0

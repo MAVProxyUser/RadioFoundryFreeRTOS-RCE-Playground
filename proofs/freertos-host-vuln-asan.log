@@ -1,0 +1,46 @@
+# VULN build (CONFIG_VULN_DEMO_REASSEMBLER=1) -- host run under AddressSanitizer
+$ ./dmrDataVulnDemoTestVuln
+=================================================================
+==46024==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000102b72078 at pc 0x0001034aabb4 bp 0x00016d2d9f90 sp 0x00016d2d9740
+WRITE of size 24 at 0x000102b72078 thread T0
+    #0 0x0001034aabb0 in __asan_memcpy+0x330 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3ebb0)
+    #1 0x000102b3f474 in dmrDataRxBurst dmrData.c:1725
+    #2 0x000102b24b50 in main dmrDataVulnDemoTest.c:114
+    #3 0x000184f8fdfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x000102b72078 is located 40 bytes before global variable 'txPacket' defined in '../../core/dmr/dmrData.c' (0x000102b720a0) of size 612
+0x000102b72078 is located 0 bytes after global variable 'privacy' defined in '../../core/dmr/dmrData.c' (0x000102b72060) of size 24
+SUMMARY: AddressSanitizer: global-buffer-overflow dmrData.c:1725 in dmrDataRxBurst
+Shadow bytes around the buggy address:
+  0x000102b71d80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b71e00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b71e80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b71f00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b71f80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x000102b72000: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00[f9]
+  0x000102b72080: f9 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b72100: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b72180: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b72200: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102b72280: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==46024==ABORTING
+exit=1 (134 = SIGABRT from ASan, expected)

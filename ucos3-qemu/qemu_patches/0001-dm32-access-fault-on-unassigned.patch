@@ -1,0 +1,2190 @@
+Subject: csky/dm32: raise access-error (DATA_ABORT) on unassigned access
+
+
+    csky/dm32: raise access-error (DATA_ABORT) on unassigned access (do_transaction_failed)
+    
+    An access to a non-existent address (the dm32.unassigned background region returns
+    MEMTX_DECODE_ERROR) silently did nothing: CSKY had no do_transaction_failed hook, so a
+    wild instruction fetch (e.g. a corrupted return address) never faulted and never reached
+    the firmware's fault vector. Real CK803 raises the access-error exception (vec 2) vectored
+    through VBR. Implement csky_cpu_do_transaction_failed to raise EXCP_CSKY_DATA_ABORT, and for
+    an instruction fetch set EPC to the faulting fetch address so a smashed return shows up as
+    EPC = the attacker's value.
+
+diff --git a/target/csky/cpu.c b/target/csky/cpu.c
+new file mode 100644
+index 0000000..9212347
+--- /dev/null
++++ b/target/csky/cpu.c
+@@ -0,0 +1,1169 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * CSKY CPU
++ *
++ * From c-sky/qemu (commit b517e1dc), by C-SKY Microsystems.
++ * Modified by Alex Kaplan, October 2026: ported to current QEMU APIs
++ * (see docs/PORT-NOTES.md).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "cpu.h"
++#include "migration/vmstate.h"
++#include "exec/cputlb.h"
++#include "exec/translation-block.h"
++#include "exec/gdbstub.h"
++#include "fpu/softfloat.h"
++#include "tcg/debug-assert.h"
++#include "accel/tcg/cpu-ops.h"
++#include "qemu/option.h"
++#include "qemu/config-file.h"
++#include "qemu/error-report.h"
++#include "csky-trace-stub.h"
++
++static void csky_cpu_set_pc(CPUState *cs, vaddr value)
++{
++    CSKYCPU *cpu = CSKY_CPU(cs);
++
++    cpu->env.pc = value;
++}
++
++/* Port note: len is size_t, as in current hw/core/cpu.h. */
++static int csky_cpu_memory_rw_debug(CPUState *cs, vaddr addr,
++                        uint8_t *buf, size_t len, bool is_write)
++{
++    int ret;
++    ret  = cpu_memory_rw_debug(cs, addr, buf, len, is_write);
++    if (ret == -1) {
++        CSKYCPU *cpu = CSKY_CPU(cs);
++        if (cpu->env.hbreak) {
++            if (is_write == false) {
++                memset(buf, 0, len);
++                ret = 0;
++            }
++        }
++    }
++    return ret;
++}
++static void csky_cpu_exec_enter(CPUState *cs)
++{
++    CSKYCPU *cpu = CSKY_CPU(cs);
++
++    if (csky_has_feature(&(cpu->env), CPU_C860) && (cpu->env.in_reset)) {
++        cs->exception_index = EXCP_CSKY_IN_RESET;
++    }
++}
++
++static bool csky_cpu_has_work(CPUState *cs)
++{
++    return cs->interrupt_request & CPU_INTERRUPT_HARD;
++}
++
++static inline void csky_set_feature(CPUCSKYState *env, uint64_t feature)
++{
++    env->features |= feature;
++}
++
++static inline void csky_clear_feature(CPUCSKYState *env, uint64_t feature)
++{
++    env->features &= ~feature;
++}
++
++/*
++ * Port note: the old fork parsed "-cpu-prop" and "-csky-extend" option
++ * groups registered from core vl.c. This port does not register them, so
++ * the options are unavailable. The DM-32UV board model (dm32uv-qemu) sets
++ * the features it needs directly (see hw/csky/dm32.c). hbreak defaults to
++ * true, the only value csky_cpu_memory_rw_debug() relies on.
++ */
++static void csky_cpu_handle_opts(CPUCSKYState *env)
++{
++    env->hbreak = true;
++}
++
++struct csky_trace_info tb_trace_info[TB_TRACE_NUM];
++
++/*
++ * Port note: called from csky_cpu_reset_hold() (the ResettablePhases hold
++ * handler), which chains to the parent class; do not chain it again here.
++ * Only the CSKYV2 reset path is kept, and the little-endian CCR adjustment
++ * is omitted because the target is little-endian only.
++ */
++static void csky_cpu_reset(CPUState *s)
++{
++    CSKYCPU *cpu = CSKY_CPU(s);
++    CPUCSKYState *env = &cpu->env;
++    uint32_t cpidr;
++
++    /* backup data before memset */
++    cpidr = env->cp0.cpidr[0];
++
++    memset(env, 0, offsetof(CPUCSKYState, features));
++
++    env->cp0.cpidr[0] = cpidr;
++    env->cp0.cpidr[1] = 0x10000000;
++    env->cp0.cpidr[2] = 0x20000000;
++    env->cp0.cpidr[3] = 0x30000000;
++    env->cp0.cpidr[4] = 0x40000000;
++    env->cp0.cpidr[5] = 0x50000000;
++    env->cp0.cpidr[6] = 0x60000000;
++    env->cp0.cpidr[7] = 0x70000000;
++
++    if (csky_has_feature(env, ABIV2_TEE)) {
++        env->tee.nt_psr = 0x80000000;
++        env->tee.t_psr = 0xc0000000;
++        env->cp0.psr = env->tee.t_psr;
++        env->psr_t = PSR_T(env->cp0.psr);
++        env->mmu = env->t_mmu;
++    } else {
++        env->cp0.psr = 0x80000000;
++        env->mmu = env->nt_mmu;
++    }
++    if (csky_has_feature(env, CPU_C860)) {
++        env->in_reset = true;
++    }
++    env->psr_s = PSR_S(env->cp0.psr);
++    env->psr_bm = PSR_BM(env->cp0.psr);
++    env->sce_condexec_bits = 1;
++    env->sce_condexec_bits_bk = 1;
++    env->mmu.msa0 = 0x1e;
++    env->mmu.msa1 = 0x16;
++
++    csky_nommu_init(env);
++
++    if (csky_has_feature(env, DENORMALIZE)) {
++        env->vfp.fp_status.flush_to_zero = 0;
++        env->vfp.fp_status.flush_inputs_to_zero = 0;
++    } else {
++        env->vfp.fp_status.flush_to_zero = 1;
++        env->vfp.fp_status.flush_inputs_to_zero = 1;
++    }
++
++    s->exception_index = -1;
++    tlb_flush(s);
++
++    env->trace_info = g_malloc0(sizeof(struct csky_trace_info) * TB_TRACE_NUM);
++    env->trace_index = 0;
++    csky_cpu_handle_opts(env);
++}
++
++/*
++ * Port note: print_insn is left NULL because the CSKY disassembler is not
++ * ported (see disas.c), so -d in_asm and gdb disassembly show raw bytes.
++ */
++static void csky_cpu_disas_set_info(const CPUState *s, disassemble_info *info)
++{
++    /*
++     * disas_initialize_debug_target() asserts that info->endian is set,
++     * even when print_insn is NULL, so it must be set here.
++     */
++    info->endian = BFD_ENDIAN_LITTLE;
++}
++
++/* CPU models */
++static ObjectClass *csky_cpu_class_by_name(const char *cpu_model)
++{
++    ObjectClass *oc;
++    char *typename;
++
++    if (cpu_model == NULL) {
++        return NULL;
++    }
++
++    typename = g_strdup_printf("%s-" TYPE_CSKY_CPU, cpu_model);
++    oc = object_class_by_name(typename);
++    g_free(typename);
++    if (oc != NULL && (object_class_dynamic_cast(oc, TYPE_CSKY_CPU) == NULL ||
++                       object_class_is_abstract(oc))) {
++        return NULL;
++    }
++    return oc;
++}
++
++static void ck510_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_510);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_CK510;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void ck520_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_520);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_CK520;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void ck610_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_610);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_CK610;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void ck610e_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_610);
++    csky_set_feature(env, ABIV1_DSP);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_CK610;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void ck610f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_610);
++    csky_set_feature(env, ABIV1_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_CK610;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void ck610ef_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV1);
++    csky_set_feature(env, CPU_610);
++    csky_set_feature(env, ABIV1_DSP);
++    csky_set_feature(env, ABIV1_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_CK610;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e801_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E801);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E801;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e801t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E801);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E801;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e802_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E802);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E802;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e802j_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E802);
++    csky_set_feature(env, ABIV2_JAVA);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E802;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e802t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E802);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E802;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e803_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E803);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E803;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e803t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E803);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E803;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804ft_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804d_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_DSP2);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804df_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_DSP2);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804dft_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_DSP2);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void e804dt_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E804);
++    csky_set_feature(env, ABIV2_DSP2);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_E804;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void i805_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_I805);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_I805;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void i805f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_I805);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_I805;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void i805dft_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_I805);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, ABIV2_DSP2);
++    csky_set_feature(env, ABIV2_FPU_SINGLE);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_I805;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c807_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C807);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C807;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c807f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C807);
++    csky_set_feature(env, ABIV2_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C807;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c807fv_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C807);
++    csky_set_feature(env, ABIV2_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C807;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810v_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810fv_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_FPU);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810tv_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810ft_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c810ftv_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C810);
++    csky_set_feature(env, ABIV2_DSP);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C810;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c860_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C860);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C860;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c860v_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C860);
++    csky_set_feature(env, ABIV2_VDSP2);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C860;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c860f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C860);
++    csky_set_feature(env, ABIV2_FPU3);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C860;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void c860fv_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C860);
++    csky_set_feature(env, ABIV2_FPU3);
++    csky_set_feature(env, ABIV2_VDSP2);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MMU);
++    env->cpuid = CSKY_CPUID_C860;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void s802_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E802);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_S802;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void s802t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E802);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_S802;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void s803_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E803);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_S803;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void s803t_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_E803);
++    csky_set_feature(env, ABIV2_TEE);
++    csky_set_feature(env, ABIV2_ELRW);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_S803;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void r807_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C807);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_R807;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++static void r807f_cpu_initfn(Object *obj)
++{
++    CSKYCPU *cpu = CSKY_CPU(obj);
++    CPUCSKYState *env = &cpu->env;
++
++    csky_set_feature(env, CPU_ABIV2);
++    csky_set_feature(env, CPU_C807);
++    csky_set_feature(env, ABIV2_FPU);
++    csky_set_feature(env, CSKY_MGU);
++    env->cpuid = CSKY_CPUID_R807;
++    env->cp0.cpidr[0] = env->cpuid;
++}
++
++typedef struct CSKYCPUInfo {
++    const char *name;
++    void (*instance_init)(Object *obj);
++} CSKYCPUInfo;
++
++/*
++ * postfix is alphabetical order: d(e), f, (h), j, (m), t, v
++ * Edsp, Float, sHield, Java, Memory, Trust, Vdsp
++ */
++static const CSKYCPUInfo csky_cpus[] = {
++    { .name = "ck510",       .instance_init = ck510_cpu_initfn },
++    { .name = "ck520",       .instance_init = ck520_cpu_initfn },
++    { .name = "ck610",       .instance_init = ck610_cpu_initfn },
++    { .name = "ck610e",      .instance_init = ck610e_cpu_initfn },
++    { .name = "ck610f",      .instance_init = ck610f_cpu_initfn },
++    { .name = "ck610ef",     .instance_init = ck610ef_cpu_initfn },
++    { .name = "ck801",       .instance_init = e801_cpu_initfn },
++    { .name = "ck801t",      .instance_init = e801t_cpu_initfn },
++    { .name = "ck802",       .instance_init = e802_cpu_initfn },
++    { .name = "ck802h",      .instance_init = e802_cpu_initfn },
++    { .name = "ck802j",      .instance_init = e802j_cpu_initfn },
++    { .name = "ck802t",      .instance_init = e802t_cpu_initfn },
++    { .name = "ck802ht",     .instance_init = e802t_cpu_initfn },
++    { .name = "ck803",       .instance_init = e804_cpu_initfn },
++    { .name = "ck803h",      .instance_init = e804_cpu_initfn },
++    { .name = "ck803t",      .instance_init = e804t_cpu_initfn },
++    { .name = "ck803ht",     .instance_init = e804t_cpu_initfn },
++    { .name = "ck803f",      .instance_init = e804f_cpu_initfn },
++    { .name = "ck803fh",     .instance_init = e804f_cpu_initfn },
++    { .name = "ck803e",      .instance_init = e804d_cpu_initfn },
++    { .name = "ck803eh",     .instance_init = e804d_cpu_initfn },
++    { .name = "ck803et",     .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803eht",    .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803ef",     .instance_init = e804df_cpu_initfn },
++    { .name = "ck803efh",    .instance_init = e804df_cpu_initfn },
++    { .name = "ck803ft",     .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803eft",    .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803efht",   .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803r1",     .instance_init = e804_cpu_initfn },
++    { .name = "ck803hr1",    .instance_init = e804_cpu_initfn },
++    { .name = "ck803tr1",    .instance_init = e804t_cpu_initfn },
++    { .name = "ck803htr1",   .instance_init = e804t_cpu_initfn },
++    { .name = "ck803fr1",    .instance_init = e804f_cpu_initfn },
++    { .name = "ck803fhr1",   .instance_init = e804f_cpu_initfn },
++    { .name = "ck803er1",    .instance_init = e804d_cpu_initfn },
++    { .name = "ck803ehr1",   .instance_init = e804d_cpu_initfn },
++    { .name = "ck803etr1",   .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803ehtr1",  .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803efr1",   .instance_init = e804df_cpu_initfn },
++    { .name = "ck803efhr1",  .instance_init = e804df_cpu_initfn },
++    { .name = "ck803ftr1",   .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803fhtr1",  .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803eftr1",  .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803efhtr1", .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803s",      .instance_init = e804_cpu_initfn },
++    { .name = "ck803sf",     .instance_init = e804f_cpu_initfn },
++    { .name = "ck803sef",    .instance_init = e804df_cpu_initfn },
++    { .name = "ck803st",     .instance_init = e804t_cpu_initfn },
++    { .name = "ck803r2",     .instance_init = e804_cpu_initfn },
++    { .name = "ck803hr2",    .instance_init = e804_cpu_initfn },
++    { .name = "ck803tr2",    .instance_init = e804t_cpu_initfn },
++    { .name = "ck803htr2",   .instance_init = e804t_cpu_initfn },
++    { .name = "ck803fr2",    .instance_init = e804f_cpu_initfn },
++    { .name = "ck803fhr2",   .instance_init = e804f_cpu_initfn },
++    { .name = "ck803er2",    .instance_init = e804d_cpu_initfn },
++    { .name = "ck803ehr2",   .instance_init = e804d_cpu_initfn },
++    { .name = "ck803etr2",   .instance_init = e804df_cpu_initfn },
++    { .name = "ck803ehtr2",  .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803efr2",   .instance_init = e804df_cpu_initfn },
++    { .name = "ck803efhr2",  .instance_init = e804df_cpu_initfn },
++    { .name = "ck803ftr2",   .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803fhtr2",  .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803eftr2",  .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803efhtr2", .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803r3",     .instance_init = e804_cpu_initfn },
++    { .name = "ck803hr3",    .instance_init = e804_cpu_initfn },
++    { .name = "ck803tr3",    .instance_init = e804t_cpu_initfn },
++    { .name = "ck803htr3",   .instance_init = e804t_cpu_initfn },
++    { .name = "ck803fr3",    .instance_init = e804f_cpu_initfn },
++    { .name = "ck803fvr3",   .instance_init = i805f_cpu_initfn },
++    { .name = "ck803fhr3",   .instance_init = e804f_cpu_initfn },
++    { .name = "ck803er3",    .instance_init = e804d_cpu_initfn },
++    { .name = "ck803ehr3",   .instance_init = e804d_cpu_initfn },
++    { .name = "ck803etr3",   .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803ehtr3",  .instance_init = e804dt_cpu_initfn },
++    { .name = "ck803efr3",   .instance_init = e804df_cpu_initfn },
++    { .name = "ck803efvr3",  .instance_init = i805dft_cpu_initfn },
++    { .name = "ck803efhr3",  .instance_init = e804df_cpu_initfn },
++    { .name = "ck803ftr3",   .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803fhtr3",  .instance_init = e804ft_cpu_initfn },
++    { .name = "ck803eftr3",  .instance_init = e804dft_cpu_initfn },
++    { .name = "ck803efhtr3", .instance_init = e804dft_cpu_initfn },
++    { .name = "ck804",       .instance_init = e804_cpu_initfn },
++    { .name = "ck804e",      .instance_init = e804_cpu_initfn },
++    { .name = "ck804ef",     .instance_init = e804f_cpu_initfn },
++    { .name = "ck804efh",    .instance_init = e804f_cpu_initfn },
++    { .name = "ck804efht",   .instance_init = e804ft_cpu_initfn },
++    { .name = "ck804eft",    .instance_init = e804ft_cpu_initfn },
++    { .name = "ck804eh",     .instance_init = e804_cpu_initfn },
++    { .name = "ck804eht",    .instance_init = e804t_cpu_initfn },
++    { .name = "ck804et",     .instance_init = e804t_cpu_initfn },
++    { .name = "ck804f",      .instance_init = e804f_cpu_initfn },
++    { .name = "ck804fh",     .instance_init = e804f_cpu_initfn },
++    { .name = "ck804ft",     .instance_init = e804ft_cpu_initfn },
++    { .name = "ck804h",      .instance_init = e804_cpu_initfn },
++    { .name = "ck804ht",     .instance_init = e804t_cpu_initfn },
++    { .name = "ck804t",      .instance_init = e804t_cpu_initfn },
++    { .name = "ck805",       .instance_init = i805_cpu_initfn },
++    { .name = "ck805e",      .instance_init = i805dft_cpu_initfn },
++    { .name = "ck805f",      .instance_init = i805f_cpu_initfn },
++    { .name = "ck805t",      .instance_init = i805dft_cpu_initfn },
++    { .name = "ck805ef",     .instance_init = i805dft_cpu_initfn },
++    { .name = "ck805et",     .instance_init = i805dft_cpu_initfn },
++    { .name = "ck805ft",     .instance_init = i805dft_cpu_initfn },
++    { .name = "ck805eft",    .instance_init = i805dft_cpu_initfn },
++    { .name = "ck807",       .instance_init = c807_cpu_initfn },
++    { .name = "ck807e",      .instance_init = c807_cpu_initfn },
++    { .name = "ck807f",      .instance_init = c807f_cpu_initfn },
++    { .name = "ck807ef",     .instance_init = c807f_cpu_initfn },
++    { .name = "ck810",       .instance_init = c810_cpu_initfn },
++    { .name = "ck810v",      .instance_init = c810v_cpu_initfn },
++    { .name = "ck810f",      .instance_init = c810f_cpu_initfn },
++    { .name = "ck810t",      .instance_init = c810t_cpu_initfn },
++    { .name = "ck810fv",     .instance_init = c810fv_cpu_initfn },
++    { .name = "ck810tv",     .instance_init = c810tv_cpu_initfn },
++    { .name = "ck810ft",     .instance_init = c810ft_cpu_initfn },
++    { .name = "ck810ftv",    .instance_init = c810ftv_cpu_initfn },
++    { .name = "ck810e",      .instance_init = c810_cpu_initfn },
++    { .name = "ck810et",     .instance_init = c810t_cpu_initfn },
++    { .name = "ck810ef",     .instance_init = c810f_cpu_initfn },
++    { .name = "ck810efm",    .instance_init = c810f_cpu_initfn },
++    { .name = "ck810eft",    .instance_init = c810ft_cpu_initfn },
++    { .name = "ck860",       .instance_init = c860_cpu_initfn },
++    { .name = "ck860v",      .instance_init = c860v_cpu_initfn },
++    { .name = "ck860f",      .instance_init = c860f_cpu_initfn },
++    { .name = "ck860fv",     .instance_init = c860fv_cpu_initfn },
++    { .name = "e801",        .instance_init = e801_cpu_initfn },
++    { .name = "e802",        .instance_init = e802_cpu_initfn },
++    { .name = "e802t",       .instance_init = e802t_cpu_initfn },
++    { .name = "e803",        .instance_init = e803_cpu_initfn },
++    { .name = "e803t",       .instance_init = e803t_cpu_initfn },
++    { .name = "e804d",       .instance_init = e804d_cpu_initfn },
++    { .name = "e804dt",      .instance_init = e804dt_cpu_initfn },
++    { .name = "e804f",       .instance_init = e804f_cpu_initfn },
++    { .name = "e804ft",      .instance_init = e804ft_cpu_initfn },
++    { .name = "e804df",      .instance_init = e804df_cpu_initfn },
++    { .name = "e804dft",     .instance_init = e804dft_cpu_initfn },
++    { .name = "c807",        .instance_init = c807_cpu_initfn },
++    { .name = "c807f",       .instance_init = c807f_cpu_initfn },
++    { .name = "c807fv",      .instance_init = c807fv_cpu_initfn },
++    { .name = "c810",        .instance_init = c810_cpu_initfn },
++    { .name = "c810v",       .instance_init = c810v_cpu_initfn },
++    { .name = "c810t",       .instance_init = c810t_cpu_initfn },
++    { .name = "c810tv",      .instance_init = c810tv_cpu_initfn },
++    { .name = "c860",        .instance_init = c860_cpu_initfn },
++    { .name = "c860v",       .instance_init = c860v_cpu_initfn },
++    { .name = "s802",        .instance_init = s802_cpu_initfn },
++    { .name = "s802t",       .instance_init = s802t_cpu_initfn },
++    { .name = "s803",        .instance_init = s803_cpu_initfn },
++    { .name = "s803t",       .instance_init = s803t_cpu_initfn },
++    { .name = "r807",        .instance_init = r807_cpu_initfn },
++    { .name = "r807f",       .instance_init = r807f_cpu_initfn },
++    { .name = "i805",        .instance_init = i805_cpu_initfn },
++    { .name = "i805f",       .instance_init = i805f_cpu_initfn },
++};
++
++/*
++ * Port note: the FPU3 GDB register extension is not ported. It used the
++ * pre-overhaul gdb_register_coprocessor() signature. ABIV2_FPU3 is only set
++ * by the c810x/c860x variants, not by ck803 (the CPU of the DM-32UV board),
++ * so the registers are not exposed to gdb. Porting it needs a GDBFeature
++ * built with GDBFeatureBuilder.
++ */
++
++static void csky_cpu_realizefn(DeviceState *dev, Error **errp)
++{
++    CPUState *cs = CPU(dev);
++    CSKYCPUClass *cc = CSKY_CPU_GET_CLASS(dev);
++    Error *local_err = NULL;
++
++    cpu_common_realize(cs, &local_err);
++    if (local_err != NULL) {
++        error_propagate(errp, local_err);
++        return;
++    }
++    qemu_init_vcpu(cs);
++    cpu_reset(cs);
++
++    cc->parent_realize(dev, errp);
++}
++
++static void csky_cpu_initfn(Object *obj)
++{
++    /*
++     * Port note: no per-instance setup is needed. The CPU state is reached
++     * with cpu_env(cs). This empty hook is kept as the instance_init.
++     */
++}
++
++static const VMStateDescription vmstate_csky_cpu = {
++    .name = "cpu",
++    .unmigratable = 1,
++};
++
++/* Port note: returns a string literal, as current QEMU requires. */
++static const gchar *csky_gdb_arch_name(CPUState *cs)
++{
++    return "csky";
++}
++
++/*
++ * Port note: reset is wired through the Resettable hold phase. The reset
++ * logic itself is in csky_cpu_reset() above.
++ */
++static void csky_cpu_reset_hold(Object *obj, ResetType type)
++{
++    CPUState *cs = CPU(obj);
++    CSKYCPUClass *mcc = CSKY_CPU_GET_CLASS(cs);
++
++    if (mcc->parent_phases.hold) {
++        mcc->parent_phases.hold(obj, type);
++    }
++    csky_cpu_reset(cs);
++}
++
++/*
++ * Port note: TB flags for the CSKYV2 layout only. cs_base is always 0 for
++ * CSKY; no mode bits are folded into the guest PC.
++ */
++static TCGTBCPUState csky_get_tb_cpu_state(CPUState *cs)
++{
++    CPUCSKYState *env = cpu_env(cs);
++    uint32_t mask = (env->features & CPU_C860)
++                    ? CSKY_MP_ASID_MASK : CSKY_ASID_MASK;
++    uint32_t flags =
++          (env->psr_s << CSKY_TBFLAG_PSR_S_SHIFT)
++        | (env->psr_bm << CSKY_TBFLAG_PSR_BM_SHIFT)
++        | (env->sce_condexec_bits << CSKY_TBFLAG_SCE_CONDEXEC_SHIFT)
++        | ((env->mmu.meh & mask) << CSKY_TBFLAG_ASID_SHIFT)
++        | (env->psr_tm << CSKY_TBFLAG_PSR_TM_SHIFT)
++        | (env->psr_t << CSKY_TBFLAG_PSR_T_SHIFT)
++        | (env->idly4_counter << CSKY_TBFLAG_IDLY4_SHIFT);
++
++    return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
++}
++
++/*
++ * The MMU index is the current PSR supervisor bit.
++ */
++int csky_cpu_mmu_index(CPUState *cs, bool ifetch)
++{
++    CPUCSKYState *env = cpu_env(cs);
++    return PSR_S(env->cp0.psr);
++}
++
++/*
++ * Port note: CSKY does not use CF_PCREL, so the TB start PC is tb->pc.
++ * csky_restore_state_to_opc() is in translate_v2.c.
++ */
++static void csky_cpu_synchronize_from_tb(CPUState *cs,
++                                         const TranslationBlock *tb)
++{
++    CPUCSKYState *env = cpu_env(cs);
++    tcg_debug_assert(!tcg_cflags_has(cs, CF_PCREL));
++    env->pc = tb->pc;
++}
++
++#include "hw/core/sysemu-cpu-ops.h"
++
++/*
++ * do_unaligned_access is in csky_tcg_ops. memory_rw_debug is a CPUClass
++ * member, set in csky_cpu_class_init().
++ */
++static const struct SysemuCPUOps csky_sysemu_ops = {
++    .has_work = csky_cpu_has_work,
++    .get_phys_addr_debug = csky_cpu_get_phys_page_debug,
++};
++
++static const TCGCPUOps csky_tcg_ops = {
++    .guest_default_memory_order = 0,
++    .mttcg_supported = false,
++
++    .initialize = csky_translate_init,
++    .translate_code = csky_cpu_translate_code,
++    .get_tb_cpu_state = csky_get_tb_cpu_state,
++    .synchronize_from_tb = csky_cpu_synchronize_from_tb,
++    .restore_state_to_opc = csky_restore_state_to_opc,
++    .mmu_index = csky_cpu_mmu_index,
++    /* The guest address space is a flat 32-bit wraparound. */
++    .pointer_wrap = cpu_pointer_wrap_uint32,
++    .tlb_fill = csky_cpu_tlb_fill,
++    .do_unaligned_access = csky_cpu_do_unaligned_access,
++    .do_transaction_failed = csky_cpu_do_transaction_failed,
++
++    /* Only CK860 (CPU_C860) sets in_reset; dormant for CK803S. */
++    .cpu_exec_enter = csky_cpu_exec_enter,
++    .cpu_exec_interrupt = csky_cpu_exec_interrupt,
++    .cpu_exec_halt = csky_cpu_has_work,
++    .cpu_exec_reset = cpu_reset,
++    .do_interrupt = csky_cpu_do_interrupt,
++};
++
++static void csky_cpu_class_init(ObjectClass *c, const void *data)
++{
++    CSKYCPUClass *mcc = CSKY_CPU_CLASS(c);
++    CPUClass *cc = CPU_CLASS(c);
++    DeviceClass *dc = DEVICE_CLASS(c);
++    ResettableClass *rc = RESETTABLE_CLASS(c);
++
++    mcc->rmr = 0x1;
++    device_class_set_parent_realize(dc, csky_cpu_realizefn,
++                                    &mcc->parent_realize);
++    resettable_class_set_parent_phases(rc, NULL, csky_cpu_reset_hold, NULL,
++                                       &mcc->parent_phases);
++
++    cc->class_by_name = csky_cpu_class_by_name;
++    cc->dump_state = csky_cpu_dump_state;
++    cc->set_pc = csky_cpu_set_pc;
++    cc->gdb_read_register = csky_cpu_gdb_read_register;
++    cc->gdb_write_register = csky_cpu_gdb_write_register;
++    cc->disas_set_info = csky_cpu_disas_set_info;
++    cc->memory_rw_debug = csky_cpu_memory_rw_debug;
++
++    /* The register count comes from the XML file, not gdb_num_core_regs. */
++    cc->gdb_core_xml_file = "csky-abiv2-softmmu-core.xml";
++    cc->gdb_arch_name = csky_gdb_arch_name;
++
++    cc->sysemu_ops = &csky_sysemu_ops;
++    cc->tcg_ops = &csky_tcg_ops;
++    dc->vmsd = &vmstate_csky_cpu;
++}
++
++static void register_cpu_type(const CSKYCPUInfo *info)
++{
++    TypeInfo type_info = {
++        .parent = TYPE_CSKY_CPU,
++        .instance_init = info->instance_init,
++    };
++
++    /* The name is heap-allocated; type_register_static() does not keep it. */
++    type_info.name = g_strdup_printf("%s-" TYPE_CSKY_CPU, info->name);
++    type_register_static(&type_info);
++    g_free((void *)type_info.name);
++}
++
++static const TypeInfo csky_cpu_type_info = {
++    .name = TYPE_CSKY_CPU,
++    .parent = TYPE_CPU,
++    .instance_size = sizeof(CSKYCPU),
++    .instance_align = __alignof(CSKYCPU),
++    .instance_init = csky_cpu_initfn,
++    .abstract = true,
++    .class_size = sizeof(CSKYCPUClass),
++    .class_init = csky_cpu_class_init,
++};
++
++static void csky_cpu_register_types(void)
++{
++    int i;
++
++    type_register_static(&csky_cpu_type_info);
++    for (i = 0; i < ARRAY_SIZE(csky_cpus); i++) {
++        register_cpu_type(&csky_cpus[i]);
++    }
++}
++
++type_init(csky_cpu_register_types)
+diff --git a/target/csky/cpu.h b/target/csky/cpu.h
+new file mode 100644
+index 0000000..908d7b7
+--- /dev/null
++++ b/target/csky/cpu.h
+@@ -0,0 +1,631 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * CSKY virtual CPU header
++ *
++ * From c-sky/qemu (commit b517e1dc), by C-SKY Microsystems.
++ * Modified by Alex Kaplan, October 2026: ported to current QEMU APIs
++ * (see docs/PORT-NOTES.md).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef CSKY_CPU_H
++#define CSKY_CPU_H
++
++/*
++ * Port note: this header follows current upstream QEMU conventions.
++ *  - ALIGNED_ONLY and TCG_GUEST_DEFAULT_MO are not defined; no current
++ *    target uses them.
++ *  - The TARGET_*_BITS defines live in cpu-param.h, which the build includes
++ *    before this header.
++ *  - CPUArchState is the real struct tag, with CPUCSKYState as its typedef
++ *    name (see the state struct below).
++ */
++#include "qemu/osdep.h"
++#include "cpu-qom.h"
++#include "exec/cpu-common.h"
++#include "exec/cpu-interrupt.h"
++#include "qemu/cpu-float.h"
++#include "fpu/softfloat.h"
++
++/* CSKY Exception definition */
++#define EXCP_NONE                   -1
++#define EXCP_CSKY_RESET             0
++#define EXCP_CSKY_ALIGN             1
++#define EXCP_CSKY_DATA_ABORT        2
++#define EXCP_CSKY_DIV               3
++#define EXCP_CSKY_UDEF              4
++#define EXCP_CSKY_PRIVILEGE         5
++#define EXCP_CSKY_TRACE             6
++#define EXCP_CSKY_BKPT              7
++#define EXCP_CSKY_URESTORE          8
++#define EXCP_CSKY_IDLY4             9
++#define EXCP_CSKY_IRQ               10
++#define EXCP_CSKY_FIQ               11
++#define EXCP_CSKY_HAI               12
++#define EXCP_CSKY_FP                13
++#define EXCP_CSKY_TLB_UNMATCH       14
++#define EXCP_CSKY_TLB_MODIFY        15
++#define EXCP_CSKY_TRAP0             16
++#define EXCP_CSKY_TRAP1             17
++#define EXCP_CSKY_TRAP2             18
++#define EXCP_CSKY_TRAP3             19
++#define EXCP_CSKY_TLB_READ_INVALID  20
++#define EXCP_CSKY_TLB_WRITE_INVALID 21
++#define EXCP_CSKY_SEMIHOST          28
++#define EXCP_CSKY_FLOAT             30
++#define EXCP_CSKY_CPU_END           31
++
++#define EXCP_CSKY_EXIT              (EXCP_INTERRUPT - 0x1)
++#define EXCP_CSKY_IN_RESET          (EXCP_INTERRUPT + 0x10000)
++
++#define CPU_INTERRUPT_FIQ   CPU_INTERRUPT_TGT_EXT_1
++
++#define TB_TRACE_NUM 4096
++struct csky_trace_info {
++    int tb_pc;
++};
++
++/* MMU Control Registers */
++struct CSKYMMU {
++   uint32_t mir;        /* CR0 */
++   uint32_t mrr;        /* CR1 */
++   uint32_t mel0;       /* CR2 */
++   uint32_t mel1;       /* CR3 */
++   uint32_t meh;        /* CR4 */
++   uint32_t mcr;        /* CR5 */
++   uint32_t mpr;        /* CR6 */
++   uint32_t mwr;        /* CR7 */
++   uint32_t mcir;       /* CR8 */
++   uint32_t cr9;        /* CR9 */
++   uint32_t cr10;       /* CR10 */
++   uint32_t cr11;       /* CR11 */
++   uint32_t cr12;       /* CR12 */
++   uint32_t cr13;       /* CR13 */
++   uint32_t cr14;       /* CR14 */
++   uint32_t cr15;       /* CR15 */
++   uint32_t cr16;       /* CR16 */
++   uint32_t mpgd0;      /* CR28, only for ck860 */
++   uint32_t mpgd1;      /* CR29, mpgd reg in ck610/ck810 */
++   uint32_t msa0;       /* CR30 */
++   uint32_t msa1;       /* CR31 */
++};
++
++/*
++ * CSKY CPUCSKYState definition.
++ *
++ * Port note: the struct tag is CPUArchState, as in other current targets,
++ * with CPUCSKYState as its typedef name. The tag must match the one that
++ * cpu_env() in hw/core/cpu.h casts to; a mismatch gives incompatible
++ * pointer type errors.
++ */
++typedef struct CPUArchState {
++    uint32_t regs[32];
++    /* target pc */
++    uint32_t pc;
++    /* C register PSR[0] */
++    uint32_t psr_c;
++    /* S register PSR[31] */
++    uint32_t psr_s;
++    /* T register PSR[30] */
++    uint32_t psr_t;
++    /* bm register PSR[10] */
++    uint32_t psr_bm;
++    /* TM register PSR[15:14] */
++    uint32_t psr_tm;
++    /* dsp control status register */
++    uint32_t dcsr_v;
++    /* dsp hi, lo, high_guard, lo_guard register */
++    uint32_t hi;
++    uint32_t lo;
++    uint32_t hi_guard;
++    uint32_t lo_guard;
++    /* Banked Registers */
++    uint32_t banked_regs[16];
++    /* Idly4 counter */
++    uint32_t idly4_counter;
++    /* which instructions sequences should be translation */
++    uint32_t sce_condexec_bits;
++    /* sce sequence may be interrupted */
++    uint32_t sce_condexec_bits_bk;
++    /* interface for intc */
++    struct {
++        uint32_t avec_b;
++        uint32_t fint_b;
++        uint32_t int_b;
++        uint32_t vec_b;
++        uint32_t iabr;
++        uint32_t isr;
++        uint32_t iptr;
++        uint32_t issr;
++    } intc_signals;
++
++    /* system control coprocessor (cp0) */
++    struct {
++        uint32_t psr;    /* CR0 */
++        uint32_t vbr;    /* CR1 */
++        uint32_t epsr;   /* CR2 */
++        uint32_t fpsr;   /* CR3 */
++        uint32_t epc;    /* CR4 */
++        uint32_t fpc;    /* CR5 */
++        uint32_t ss0;    /* CR6 */
++        uint32_t ss1;    /* CR7 */
++        uint32_t ss2;    /* CR8 */
++        uint32_t ss3;    /* CR9 */
++        uint32_t ss4;    /* CR10 */
++        uint32_t gcr;    /* CR11 */
++        uint32_t gsr;    /* CR12 */
++        uint32_t cpidr[8];  /* CSKYV2 have 8 physic CR13 register */
++        uint32_t cpidr_counter;
++        uint32_t dcsr;    /* CR14 */
++        uint32_t cpwr;    /* CR15 */
++        uint32_t dummy;   /* no CR16 */
++        uint32_t cfr;     /* CR17 */
++        uint32_t ccr;     /* CR18 */
++        uint32_t capr;    /* CR19 */
++        uint32_t pacr[8]; /* CR20 */
++        uint32_t prsr;    /* CR21 */
++        uint32_t mpid;    /* CR30 */
++        uint32_t chr;     /* CR31 */
++    } cp0;
++
++    /*
++     * Stack pointer: the sp in use is held in regs[14].
++     * Without the ABIV2_TEE feature, only nt_Xsp is used.
++     */
++    struct {
++        uint32_t nt_usp;  /* Non-secured user sp */
++        uint32_t nt_ssp;  /* CR<6,3>, Non-secured supervisor sp */
++        uint32_t nt_asp;  /* AF = 1, Non-secured sp */
++        uint32_t nt_int_sp; /* CR<15, 1>, ISE = 1, Non-secured interrupt sp. */
++        uint32_t t_usp;   /* CR<7,3>, Secured user sp */
++        uint32_t t_ssp;   /* Secured supervisor sp */
++        uint32_t t_asp;   /* AF = 1, Secured sp */
++        uint32_t t_int_sp;  /* CR<15, 1>, ISE = 1, Secured interrupt sp. */
++    } stackpoint;
++
++    /* registers for tee */
++    struct {
++        uint32_t t_psr;   /* CR<0,0>, T_PSR */
++        uint32_t nt_psr;  /* CR<0,0>, CR<0,3>, NT_PSR */
++        uint32_t t_vbr;   /* CR<1,0>, T_VBR */
++        uint32_t nt_vbr;  /* CR<1,0>, CR<1,3>, NT_VBR */
++        uint32_t t_epsr;  /* CR<2,0>, T_EPSR */
++        uint32_t nt_epsr; /* CR<2,0>, CR<2,3>, NT_EPSR */
++        uint32_t t_epc;   /* CR<4,0>, T_EPC */
++        uint32_t nt_epc;  /* CR<4,0>, CR<4,3>, NT_EPC */
++        uint32_t t_dcr;   /* CR<8,3>, T_DCR */
++        uint32_t t_pcr;   /* CR<9,3>, T_PCR */
++        uint32_t t_ebr;   /* CR<1,1>, T_EBR */
++        uint32_t nt_ebr;  /* CR<1,1>, CR<10,3>, NT_EBR */
++    } tee;
++
++    /* FPU registers */
++    struct {
++        float32 fr[32];     /* FPU general registers */
++        uint32_t fpcid;     /* Provide the information about FPC. */
++        uint32_t fcr;       /* Control register of FPC */
++        uint32_t fsr;       /* Status register of FPC */
++        uint32_t fir;       /* Instruction register of FPC */
++        uint32_t fesr;      /* Status register for exception process */
++        uint32_t feinst1;   /* The exceptional instruction */
++        uint32_t feinst2;   /* The exceptional instruction */
++        float_status fp_status;
++        float_status standard_fp_status;
++    } cp1;
++
++    /* VFP coprocessor state.  */
++    struct {
++        union VDSP {
++            float64  fpu[2];
++            float64  f64[2];
++            float32  f32[4];
++            float16  f16[8];
++            uint64_t udspl[2];
++            int64_t  dspl[2];
++            uint32_t udspi[4];
++            int32_t  dspi[4];
++            uint16_t udsps[8];
++            int16_t  dsps[8];
++            uint8_t  udspc[16];
++            int8_t   dspc[16];
++        } reg[32];
++        uint32_t fid;
++        uint32_t fcr;
++        uint32_t fesr;
++        /*
++         * fp_status is the "normal" fp status. standard_fp_status retains
++         * values corresponding to the ARM "Standard FPSCR Value", ie
++         * default-NaN, flush-to-zero, round-to-nearest and is used by
++         * any operations (generally Neon) which the architecture defines
++         * as controlled by the standard FPSCR value rather than the FPSCR.
++         *
++         * To avoid having to transfer exception bits around, we simply
++         * say that the FPSCR cumulative exception flags are the logical
++         * OR of the flags in the two fp statuses. This relies on the
++         * only thing which needs to read the exception flags being
++         * an explicit FPSCR read.
++         */
++        float_status fp_status;
++        float_status standard_fp_status;
++    } vfp;
++    /* trace registers */
++    struct {
++            uint32_t tcr;
++            uint32_t ter;
++            uint32_t tsr;
++            uint32_t cyc;
++            uint32_t sync;
++            uint32_t hw_trgr;
++            uint32_t addr_cmpr_config[2];
++            uint32_t addr_cmpr[2];
++            uint32_t asid;
++            uint32_t data_cmpr_config[2];
++            uint32_t data_cmpr[2];
++            uint32_t channel;
++            uint32_t data;
++            uint32_t status;
++    } cp14;
++    /* MPTimer coprocessor state. */
++    struct {
++        uint32_t ctlr;
++        uint32_t isr;
++        uint32_t ccvr_hi;
++        uint32_t ccvr_lo;
++        uint32_t cmvr_hi;
++        uint32_t cmvr_lo;
++        uint32_t lvr;
++    } mptimer;
++    /* intc base addr */
++    uint32_t intc_bar;
++    uint32_t excl_val;
++    uint32_t excl_addr;
++    struct CSKYMMU mmu;     /* mmu control registers used now. */
++    struct CSKYMMU nt_mmu;  /* Non-Trust mmu control registers. */
++    struct CSKYMMU t_mmu;   /* Non-Trust mmu control registers. */
++
++    struct CPUCSKYTLBContext *tlb_context;
++
++    uint32_t tls_value;
++    bool in_reset;
++
++    /*
++     * Port note: the generic TCG TLB cache fields are not part of
++     * CPUArchState; current QEMU keeps them on CPUState. CSKY's own MMU
++     * state is in tlb_context above.
++     */
++
++    /* These fields after the common ones so they are preserved on reset.  */
++
++    /* Internal CPU feature flags.  */
++    uint64_t features;
++
++    /* pctrace */
++    uint32_t pctrace;
++
++    /* binstart */
++    uint32_t binstart;
++
++    uint32_t cpuid;
++
++    void *nvic;
++    void *mptimerdev;
++    /* exclusive running when received vcont */
++    int excl;
++    uint32_t mmu_default;
++    uint32_t full_mmu;
++
++    uint32_t tb_trace;
++    uint32_t jcount_start;
++    uint32_t jcount_end;
++    uint32_t last_pc;
++    uint32_t cpu_freq;
++    bool     hbreak;
++
++    struct csky_boot_info *boot_info;
++    struct csky_trace_info *trace_info;
++    uint32_t trace_index;
++    /* Self-reference: use the struct tag, not the CPUCSKYState typedef. */
++    struct CPUArchState *next_cpu;
++    uint32_t tb_count;
++    uint32_t exit_addr;
++} CPUCSKYState;
++
++/**
++ * ArchCPU (aliased to CSKYCPU by cpu-qom.h's OBJECT_DECLARE_CPU_TYPE):
++ * @env: #CPUCSKYState
++ *
++ * A CSKY CPU.
++ *
++ * Port note: this struct must be named "struct ArchCPU", as declared by
++ * OBJECT_DECLARE_CPU_TYPE in cpu-qom.h.
++ */
++struct ArchCPU {
++    /*< private >*/
++    CPUState parent_obj;
++    /*< public >*/
++
++    CPUCSKYState env;
++};
++
++/*
++ * Port note: the class body lives here, after the generic headers that
++ * define CPUClass and ResettablePhases, as in other current targets.
++ */
++struct CSKYCPUClass {
++    /*< private >*/
++    CPUClass parent_class;
++    /*< public >*/
++
++    DeviceRealize parent_realize;
++    ResettablePhases parent_phases;
++    uint32_t rmr;
++    uint32_t rvbr;
++};
++
++/* functions statement */
++void csky_translate_init(void);
++int csky_cpu_handle_mmu_fault(CPUState *cs, vaddr address, int size, int rw,
++                              int mmu_idx);
++int cpu_csky_signal_handler(int host_signum, void *pinfo, void *puc);
++
++G_NORETURN void csky_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
++                                             MMUAccessType access_type,
++                                             int mmu_idx, uintptr_t retaddr);
++G_NORETURN void csky_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
++                                               vaddr addr, unsigned size,
++                                               MMUAccessType access_type,
++                                               int mmu_idx, MemTxAttrs attrs,
++                                               MemTxResult response,
++                                               uintptr_t retaddr);
++int csky_cpu_gdb_read_register(CPUState *cs, GByteArray *mem_buf, int n);
++int csky_cpu_gdb_write_register(CPUState *cs, uint8_t *mem_buf, int n);
++void csky_cpu_do_interrupt(CPUState *cs);
++hwaddr csky_cpu_get_phys_page_debug(CPUState *env, vaddr addr);
++bool csky_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
++void csky_nommu_init(CPUCSKYState *env);
++void csky_cpu_dump_state(CPUState *cs, FILE *f, int flags);
++vaddr csky_do_semihosting(CPUCSKYState *env);
++int csky_cpu_mmu_index(CPUState *cs, bool ifetch);
++
++/*
++ * These three are defined in translate_v2.c/mmu.c respectively but wired
++ * up as TCGCPUOps members in cpu.c's csky_tcg_ops -- declared here so
++ * cpu.c (and anyone else) can see them without each needing its own
++ * ad hoc forward declaration.
++ */
++void csky_cpu_translate_code(CPUState *cpu, TranslationBlock *tb,
++                             int *max_insns, vaddr pc, void *host_pc);
++void csky_restore_state_to_opc(CPUState *cs, const TranslationBlock *tb,
++                               const uint64_t *data);
++bool csky_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
++                       MMUAccessType access_type, int mmu_idx,
++                       bool probe, uintptr_t retaddr);
++
++#define CSKY_CPU_TYPE_SUFFIX "-" TYPE_CSKY_CPU
++#define CSKY_CPU_TYPE_NAME(name) (name CSKY_CPU_TYPE_SUFFIX)
++#define CPU_RESOLVING_TYPE TYPE_CSKY_CPU
++
++#define cpu_signal_handler  cpu_csky_signal_handler
++
++/*
++ * Port note: there is no cpu_list macro or csky_cpu_list(); "-cpu help" is
++ * handled generically. exec/cpu-all.h is not included, as current QEMU
++ * splits it into exec/cpu-common.h and exec/cpu-interrupt.h (both included
++ * above).
++ */
++
++/* FIXME MMU modes definitions */
++#define MMU_USER_IDX  0
++#define CSKY_USERMODE 0
++
++/* bit usage in tb flags field. */
++#define CSKY_TBFLAG_SCE_CONDEXEC_SHIFT  0
++#define CSKY_TBFLAG_SCE_CONDEXEC_MASK   (0x1F << CSKY_TBFLAG_SCE_CONDEXEC_SHIFT)
++#define CSKY_TBFLAG_PSR_S_SHIFT         5
++#define CSKY_TBFLAG_PSR_S_MASK          (0x1 << CSKY_TBFLAG_PSR_S_SHIFT)
++#define CSKY_TBFLAG_CPID_SHIFT          6
++#define CSKY_TBFLAG_CPID_MASK           (0xF << CSKY_TBFLAG_CPID_SHIFT)
++#define CSKY_TBFLAG_ASID_SHIFT          10
++#define CSKY_TBFLAG_MP_ASID_MASK        (0xFFF << CSKY_TBFLAG_ASID_SHIFT)
++#define CSKY_TBFLAG_ASID_MASK           (0xFF << CSKY_TBFLAG_ASID_SHIFT)
++#define CSKY_TBFLAG_PSR_BM_SHIFT        22
++#define CSKY_TBFLAG_PSR_BM_MASK         (0x1 << CSKY_TBFLAG_PSR_BM_SHIFT)
++#define CSKY_TBFLAG_PSR_TM_SHIFT        23
++#define CSKY_TBFLAG_PSR_TM_MASK         (0x3 << CSKY_TBFLAG_PSR_TM_SHIFT)
++#define CSKY_TBFLAG_PSR_T_SHIFT         25
++#define CSKY_TBFLAG_PSR_T_MASK          (0x1 << CSKY_TBFLAG_PSR_T_SHIFT)
++#define CSKY_TBFLAG_IDLY4_SHIFT         26
++#define CSKY_TBFLAG_IDLY4_MASK          (0x7 << CSKY_TBFLAG_IDLY4_SHIFT)
++/* TB flags[29:31] are unused */
++
++
++#define CSKY_TBFLAG_SCE_CONDEXEC(flag)  \
++    (((flag) & CSKY_TBFLAG_SCE_CONDEXEC_MASK) >> CSKY_TBFLAG_SCE_CONDEXEC_SHIFT)
++#define CSKY_TBFLAG_PSR_S(flag) \
++    (((flag) & CSKY_TBFLAG_PSR_S_MASK) >> CSKY_TBFLAG_PSR_S_SHIFT)
++#define CSKY_TBFLAG_PSR_BM(flag) \
++    (((flag) & CSKY_TBFLAG_PSR_BM_MASK) >> CSKY_TBFLAG_PSR_BM_SHIFT)
++#define CSKY_TBFLAG_CPID(flag)    \
++    (((flag) & CSKY_TBFLAG_CPID_MASK) >> CSKY_TBFLAG_CPID_SHIFT)
++#define CSKY_TBFLAG_PSR_TM(flag)    \
++    (((flag) & CSKY_TBFLAG_PSR_TM_MASK) >> CSKY_TBFLAG_PSR_TM_SHIFT)
++#define CSKY_TBFLAG_PSR_T(flag)    \
++    (((flag) & CSKY_TBFLAG_PSR_T_MASK) >> CSKY_TBFLAG_PSR_T_SHIFT)
++
++/* CPU id */
++#define CSKY_CPUID_CK510        0x00000000
++#define CSKY_CPUID_CK520        0x00000000
++#define CSKY_CPUID_CK610        0x1000f002
++#define CSKY_CPUID_CK620        0x1000f002
++
++#define CSKY_CPUID_E801         0x0400000c
++#define CSKY_CPUID_E802         0x0404000c
++#define CSKY_CPUID_E803         0x0408000c
++#define CSKY_CPUID_E804         0x040c000c
++#define CSKY_CPUID_R807         0x0440000c
++#define CSKY_CPUID_I805         0x0480000c
++#define CSKY_CPUID_S802         0x04c0000c
++#define CSKY_CPUID_S803         0x04c4000c
++#define CSKY_CPUID_C807         0x0500000c
++#define CSKY_CPUID_C810         0x0504000c
++#define CSKY_CPUID_C860         0x0508000c
++
++/* cpu features flags */
++#define CPU_ABIV1               ((uint64_t)0x1 << 0)
++#define CPU_ABIV2               ((uint64_t)0x1 << 1)
++#define CPU_510                 ((uint64_t)0x1 << 2)
++#define CPU_520                 ((uint64_t)0x1 << 3)
++#define CPU_610                 ((uint64_t)0x1 << 4)
++#define CPU_620                 ((uint64_t)0x1 << 5)
++#define CPU_E801                ((uint64_t)0x1 << 6)
++#define CPU_E802                ((uint64_t)0x1 << 7)
++#define CPU_E803                ((uint64_t)0x1 << 8)
++#define CPU_C807                ((uint64_t)0x1 << 10)
++#define CPU_C810                ((uint64_t)0x1 << 11)
++#define CPU_C860                ((uint64_t)0x1 << 13)
++#define CSKY_MMU                ((uint64_t)0x1 << 16)
++#define CSKY_MGU                ((uint64_t)0x1 << 17)
++#define ABIV1_DSP               ((uint64_t)0x1 << 18)
++#define ABIV1_FPU               ((uint64_t)0x1 << 19)
++#define ABIV2_TEE               ((uint64_t)0x1 << 20)
++#define ABIV2_DSP               ((uint64_t)0x1 << 21)
++#define ABIV2_FPU               ((uint64_t)0x1 << 22)
++#define ABIV2_FPU_SINGLE        ((uint64_t)0x1 << 23)
++#define ABIV2_JAVA              ((uint64_t)0x1 << 26)
++#define ABIV2_VDSP64            ((uint64_t)0x1 << 27)
++#define ABIV2_VDSP128           ((uint64_t)0x1 << 28)
++#define ABIV2_ELRW              ((uint64_t)0x1 << 29)
++#define UNALIGNED_ACCESS        ((uint64_t)0x1 << 30)
++#define ABIV2_DSP2              ((uint64_t)0x1 << 31)
++#define ABIV2_VDSP2             ((uint64_t)0x1 << 32)
++#define ABIV2_FPU3              ((uint64_t)0x1 << 36)
++#define DENORMALIZE             ((uint64_t)0x1 << 37)
++
++
++#define CPU_E804                (CPU_E803)
++#define CPU_I805                (CPU_E803 | ABIV2_VDSP2)
++
++#define ABIV2_FLOAT_S           (ABIV2_FPU_SINGLE | ABIV2_FPU | ABIV2_FPU3)
++#define ABIV2_FLOAT_D           (ABIV2_FPU | ABIV2_FPU3)
++#define ABIV2_FLOAT_ALL         (ABIV2_FPU | ABIV2_FPU3)
++
++/* get bit from psr */
++#define PSR_CPID_MASK   0x0f000000
++#define PSR_CPID(psr)   (((psr) & PSR_CPID_MASK) >> 24)
++#define PSR_IE_MASK     0x00000040
++#define PSR_IE(psr)     (((psr) & PSR_IE_MASK) >> 6)
++#define PSR_EE_MASK     0x00000100
++#define PSR_EE(psr)     (((psr) & PSR_EE_MASK) >> 8)
++#define PSR_FE_MASK     0x00000010
++#define PSR_FE(psr)     (((psr) & PSR_FE_MASK) >> 4)
++#define PSR_S_MASK      0x80000000
++#define PSR_S(psr)      (((psr) & PSR_S_MASK) >> 31)
++#define PSR_BM_MASK     0x00000400
++#define PSR_BM(psr)     (((psr) & PSR_BM_MASK) >> 10)
++#define PSR_C_MASK      0x00000001
++#define PSR_C(psr)      (((psr) & PSR_C_MASK) >> 0)
++#define PSR_TM_MASK     0x0000c000
++#define PSR_TM(psr)     (((psr) & PSR_TM_MASK) >> 14)
++#define PSR_TP_MASK     0x00002000
++#define PSR_TP(psr)     (((psr) & PSR_TP_MASK) >> 13)
++#define PSR_VEC_MASK    0x00ff0000
++#define PSR_VEC(psr)    (((psr) & PSR_VEC_MASK) >> 16)
++/* get bit from psr when has tee */
++#define PSR_T_MASK      0x40000000
++#define PSR_T(psr)      (((psr) & PSR_T_MASK) >> 30)
++#define PSR_SP_MASK     0x20000000
++#define PSR_SP(psr)     (((psr) & PSR_SP_MASK) >> 29)
++#define PSR_HS_MASK     0x10000000
++#define PSR_HS(psr)     (((psr) & PSR_HS_MASK) >> 28)
++#define PSR_SC_MASK     0x08000000
++#define PSR_SC(psr)     (((psr) & PSR_SC_MASK) >> 27)
++#define PSR_SD_MASK     0x04000000
++#define PSR_SD(psr)     (((psr) & PSR_SD_MASK) >> 26)
++#define PSR_ST_MASK     0x02000000
++#define PSR_ST(psr)     (((psr) & PSR_ST_MASK) >> 25)
++
++/* MMU MCIR bit MASK */
++#define CSKY_MCIR_TLBP_SHIFT        31
++#define CSKY_MCIR_TLBP_MASK         (1 << CSKY_MCIR_TLBP_SHIFT)
++#define CSKY_MCIR_TLBR_SHIFT        30
++#define CSKY_MCIR_TLBR_MASK         (1 << CSKY_MCIR_TLBR_SHIFT)
++#define CSKY_MCIR_TLBWI_SHIFT       29
++#define CSKY_MCIR_TLBWI_MASK        (1 << CSKY_MCIR_TLBWI_SHIFT)
++#define CSKY_MCIR_TLBWR_SHIFT       28
++#define CSKY_MCIR_TLBWR_MASK        (1 << CSKY_MCIR_TLBWR_SHIFT)
++#define CSKY_MCIR_TLBINV_SHIFT      27
++#define CSKY_MCIR_TLBINV_MASK       (1 << CSKY_MCIR_TLBINV_SHIFT)
++#define CSKY_MCIR_TLBINV_ALL_SHIFT  26
++#define CSKY_MCIR_TLBINV_ALL_MASK   (1 << CSKY_MCIR_TLBINV_ALL_SHIFT)
++#define CSKY_MCIR_TLBINV_IDX_SHIFT  25
++#define CSKY_MCIR_TLBINV_IDX_MASK   (1 << CSKY_MCIR_TLBINV_IDX_SHIFT)
++#define CSKY_MCIR_TTLBINV_ALL_SHIFT 24
++#define CSKY_MCIR_TTLBINV_ALL_MASK  (1 << CSKY_MCIR_TTLBINV_ALL_SHIFT)
++
++
++#define CSKY_VPN_MASK            0xfffff000
++#define CSKY_VPN_SHIFT           12
++#define CSKY_ASID_SHIFT          0
++
++/* C860 tlb instruction's reg mask */
++#define CSKY_MP_ASID_MASK        0xfff
++
++/* CK610 CK807 CK810 instruction's reg mask */
++#define CSKY_ASID_MASK           0xff
++
++static inline CSKYCPU *csky_env_get_cpu(CPUCSKYState *env)
++{
++    return container_of(env, CSKYCPU, env);
++}
++
++static inline CPUCSKYState *csky_cpu_get_env(CPUState *obj)
++{
++    return &((CSKYCPU *)obj)->env;
++}
++
++static inline bool csky_has_feature(CPUCSKYState *env, uint64_t feature)
++{
++    if (env->features & feature) {
++        return true;
++    } else {
++        return false;
++    }
++}
++static inline uint32_t csky_env_get_asid(CPUCSKYState *env)
++{
++    uint32_t asid;
++    if (env->features & CPU_C860) {
++        asid = env->mmu.meh & CSKY_MP_ASID_MASK;
++    } else {
++        asid = env->mmu.meh & CSKY_ASID_MASK;
++    }
++    return asid;
++
++}
++#define ENV_GET_CPU(e) CPU(csky_env_get_cpu(e))
++
++#define ENV_OFFSET offsetof(CSKYCPU, env)
++
++#define ENV_GET_MMU(e) csky_has_feature(e, CSKY_MMU)
++#define ENV_GET_ASID(e) csky_env_get_asid(e)
++
++
++/*
++ * Port note: there is no cpu_mmu_index() inline here; use the
++ * TCGCPUOps.mmu_index hook (csky_cpu_mmu_index in cpu.c). TB state comes
++ * from TCGCPUOps.get_tb_cpu_state (csky_get_tb_cpu_state in cpu.c).
++ */
++
++#endif /* CSKY_CPU_H */
+diff --git a/target/csky/helper.c b/target/csky/helper.c
+new file mode 100644
+index 0000000..a9d53aa
+--- /dev/null
++++ b/target/csky/helper.c
+@@ -0,0 +1,359 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * CSKY helper
++ *
++ * From c-sky/qemu (commit b517e1dc), by C-SKY Microsystems.
++ * Modified by Alex Kaplan, October 2026: ported to current QEMU APIs
++ * (see docs/PORT-NOTES.md).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "translate.h"
++#include "exec/gdbstub.h"
++#include "csky-trace-stub.h"
++#include "semihosting/semihost.h"
++#include "accel/tcg/cpu-ldst.h"
++#include "accel/tcg/cpu-ldst-common.h"
++#include "exec/memopidx.h"
++#include "exec/helper-proto.h"
++#include "qemu/host-utils.h"
++#include "accel/tcg/cpu-loop.h"
++#include "hw/core/loader.h"
++
++/*
++ * Port note: the old fork's cpu_ldl_code()/cpu_lduw_code() wrappers are gone.
++ * These build an explicit MemOpIdx and call cpu_ldl_code_mmu() or
++ * cpu_ldw_code_mmu(). They read the exception vector table after
++ * translation, not during code generation, so translator_ld*() does not
++ * apply. The target is little-endian only, and ra=0 is safe because these
++ * reads cannot fault into a nested restorable exception.
++ */
++uint32_t csky_ldl_code_helper(CPUCSKYState *env, vaddr addr)
++{
++    CPUState *cs = CPU(csky_env_get_cpu(env));
++    MemOpIdx oi = make_memop_idx(MO_TEUL, csky_cpu_mmu_index(cs, true));
++    return cpu_ldl_code_mmu(env, addr, oi, 0);
++}
++
++uint16_t csky_lduw_code_helper(CPUCSKYState *env, vaddr addr)
++{
++    CPUState *cs = CPU(csky_env_get_cpu(env));
++    MemOpIdx oi = make_memop_idx(MO_TEUW, csky_cpu_mmu_index(cs, true));
++    return cpu_ldw_code_mmu(env, addr, oi, 0);
++}
++
++/*
++ * Port note: csky_cpu_list() (the "-cpu help" listing) is not ported. Modern
++ * QEMU has no per-target cpu_list hook and handles "-cpu help" through QOM
++ * type introspection.
++ */
++
++void csky_nommu_init(CPUCSKYState *env)
++{
++    env->tlb_context = g_malloc0(sizeof(CPUCSKYTLBContext));
++    if (env->features & ABIV2_TEE) {
++        env->tlb_context->tlb = env->tlb_context->t_tlb;
++        env->tlb_context->round_robin = env->tlb_context->t_round_robin;
++    } else {
++        env->tlb_context->tlb = env->tlb_context->nt_tlb;
++        env->tlb_context->round_robin = env->tlb_context->nt_round_robin;
++    }
++
++    /* mmu_get_physical_address */
++    env->tlb_context->get_physical_address = nommu_get_physical_address;
++    env->tlb_context->helper_tlbp = csky_tlbp;
++    env->tlb_context->helper_tlbwi = csky_tlbwi;
++    env->tlb_context->helper_tlbwr = csky_tlbwr;
++    env->tlb_context->helper_tlbr = csky_tlbr;
++
++}
++
++/*
++ * Port note: TCGCPUOps.do_unaligned_access is G_NORETURN and must raise an
++ * exception. The old fork's transparent unaligned-access path (taken when
++ * UNALIGNED_ACCESS was set, which only the dropped "-cpu-prop
++ * unaligned_access=on" option could do) is not preserved. This always raises
++ * EXCP_CSKY_ALIGN. Nothing in hw/csky/dm32.c sets the feature bit, so the
++ * DM-32UV board model (dm32uv-qemu) never reaches that path. Supporting it
++ * would need MO_UNALN memops in translate_v2.c.
++ */
++G_NORETURN void csky_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
++                                             MMUAccessType access_type,
++                                             int mmu_idx, uintptr_t retaddr)
++{
++    CPUCSKYState *env = cpu_env(cs);
++
++    cpu_restore_state(cs, retaddr);
++    helper_exception(env, EXCP_CSKY_ALIGN);
++    g_assert_not_reached();
++}
++
++/*
++ * Bus/transaction fault: an access to a non-existent address (the dm32.unassigned
++ * background region returns MEMTX_DECODE_ERROR). On real CK803 an access to an unmapped
++ * address raises the "access error" exception (EXCP_CSKY_DATA_ABORT, vec 2), vectored
++ * through VBR. Without this hook QEMU silently dropped the error, so a wild instruction
++ * fetch (e.g. a corrupted return address) never faulted and the firmware's fault vector
++ * was never reached. For an instruction fetch we point EPC at the faulting fetch address,
++ * so a smashed return address shows up as EPC = the attacker's value.
++ */
++G_NORETURN void csky_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
++                                               vaddr addr, unsigned size,
++                                               MMUAccessType access_type,
++                                               int mmu_idx, MemTxAttrs attrs,
++                                               MemTxResult response,
++                                               uintptr_t retaddr)
++{
++    CPUCSKYState *env = cpu_env(cs);
++
++    cpu_restore_state(cs, retaddr);
++    if (access_type == MMU_INST_FETCH) {
++        env->pc = addr;                 /* EPC = the faulting fetch addr (e.g. corrupted r15) */
++    }
++    helper_exception(env, EXCP_CSKY_DATA_ABORT);
++    g_assert_not_reached();
++}
++
++
++static inline int cskycpu_need_respond_interrupts(CPUCSKYState *env)
++{
++    if (env->idly4_counter != 0) {
++        return 0;
++    }
++
++    if (env->intc_signals.fint_b && PSR_FE(env->cp0.psr)) {
++        return 1;
++    }
++
++    if (env->intc_signals.int_b && PSR_IE(env->cp0.psr)) {
++        return 1;
++    }
++
++    return 0;
++}
++
++static inline int cskycpu_excp_from_sig(CPUCSKYState *env)
++{
++    if (env->intc_signals.avec_b) {
++        if (env->intc_signals.fint_b) {
++            return EXCP_CSKY_FIQ;
++        } else {
++            return EXCP_CSKY_IRQ;
++        }
++    } else {
++        return env->intc_signals.vec_b;
++    }
++}
++
++static void csky_do_exit(CPUCSKYState *env)
++{
++    qemu_log_mask(LOG_GUEST_ERROR,
++                  "qemu: pc equals address 0x%08x, force exit\n",
++                  env->exit_addr);
++    exit(0);
++}
++
++/* For system mode */
++/* For tee interrupts */
++static inline void do_helper_tee_interrupt(CPUState *cs, CPUCSKYState *env)
++{
++    helper_tee_save_cr(env);
++    if (env->psr_t &&
++        !(env->intc_signals.issr
++          & (1 << (cs->exception_index - 32)))) {
++        /* Trust world switch to Non-Trust world */
++        cpu_stl_le_data_ra(env, env->stackpoint.t_ssp - 4, env->pc, 0);
++        cpu_stl_le_data_ra(env, env->stackpoint.t_ssp - 8, env->cp0.psr, 0);
++        env->stackpoint.t_ssp -= 8;
++        /* save GPRs to trust-supervised stack. */
++        helper_tee_save_gpr(env);
++        env->tee.t_psr |= PSR_HS_MASK;
++        env->tee.nt_epsr = env->tee.nt_psr;
++        env->tee.nt_psr |= PSR_SP_MASK;
++        env->tee.nt_psr |= PSR_S_MASK;
++        env->cp0.psr = env->tee.nt_psr;
++    } else if (!env->psr_t &&
++               (env->intc_signals.issr
++                & (1 << (cs->exception_index - 32)))) {
++        /* Non-Trust world switch to Trust world */
++        cpu_stl_le_data_ra(env, env->stackpoint.nt_ssp - 4, env->pc, 0);
++        cpu_stl_le_data_ra(env, env->stackpoint.nt_ssp - 8, env->cp0.psr, 0);
++        env->stackpoint.nt_ssp -= 8;
++        env->tee.t_epsr = env->tee.t_psr;
++        env->tee.t_psr &= ~PSR_SP_MASK;
++        env->tee.t_psr &= ~PSR_SC_MASK;
++        env->tee.t_psr |= PSR_S_MASK;
++        env->cp0.psr = env->tee.t_psr;
++    } else {
++        env->cp0.epc = env->pc;
++        env->cp0.epsr = env->cp0.psr;
++    }
++    helper_record_psr_bits(env);
++    helper_tee_choose_cr(env);
++}
++
++/* Interface for interrupts and exceptions */
++void csky_cpu_do_interrupt(CPUState *cs)
++{
++    CSKYCPU *cpu = CSKY_CPU(cs);
++    CPUCSKYState *env = &cpu->env;
++    int af_bk;
++    if ((cs->exception_index == EXCP_CSKY_SEMIHOST)) {
++            csky_do_semihosting(env);
++            env->pc += 6;
++            return;
++    }
++
++    if ((cs->exception_index == EXCP_CSKY_EXIT)) {
++            csky_do_exit(env);
++    }
++
++    if ((cs->exception_index == EXCP_CSKY_TRACE)
++            && cs->interrupt_request
++            && cskycpu_need_respond_interrupts(env)) {
++        env->cp0.psr |= PSR_TP_MASK;
++        return;
++    }
++
++    if ((cs->exception_index == EXCP_CSKY_RESET)) {
++        env->pc = csky_ldl_code_helper(env,
++                                       env->cp0.vbr + cs->exception_index * 4);
++        cs->exception_index = -1;
++        return;
++    }
++    env->excl_addr = -1;
++    if (unlikely(env->idly4_counter != 0)) {
++        /* Set the psr_c */
++        env->psr_c = 1;
++    }
++
++    /* FIXME: back up sce_cond_bit to psr[cpidfields] (CSKYV2). */
++    helper_save_sp(env);
++    helper_update_psr(env);
++    af_bk = (env->cp0.psr & 0x2) >> 1;
++    if (unlikely(env->intc_signals.fint_b
++            && (cs->exception_index == EXCP_CSKY_FIQ
++                || cs->exception_index > EXCP_CSKY_CPU_END))) {
++        env->cp0.fpc = env->pc;
++        env->cp0.fpsr = env->cp0.psr;
++        /* clear FE bit */
++        env->cp0.psr &= ~PSR_FE_MASK;
++    } else if ((env->cp0.psr & PSR_EE_MASK) || env->intc_signals.int_b) {
++        if (env->features & ABIV2_TEE && (cs->exception_index >= 32)) {
++            /* tee interrupt */
++            do_helper_tee_interrupt(cs, env);
++        } else {
++            /* interrupt for cpu without tee, or exceptions. */
++            env->cp0.epc = env->pc;
++            env->cp0.epsr = env->cp0.psr;
++        }
++    } else {
++        cs->exception_index = EXCP_CSKY_URESTORE;
++    }
++
++    /* Set the vec in the psr */
++    env->cp0.psr &= ~(0xff << 16);
++    env->cp0.psr |= cs->exception_index << 16;
++    env->cp0.epsr &= ~(0xff << 16);
++    env->cp0.epsr |= cs->exception_index << 16;
++    if (cs->exception_index >= 32) {
++        env->intc_signals.isr &= ~0xff;
++        env->intc_signals.isr |= cs->exception_index;
++        env->intc_signals.iabr |= 1 << (cs->exception_index - 32);
++    }
++    env->cp0.psr |= PSR_S_MASK;
++    env->cp0.psr &= ~PSR_TP_MASK;
++    env->cp0.psr &= ~PSR_EE_MASK;
++    env->cp0.psr &= ~PSR_IE_MASK;
++    env->cp0.psr &= ~PSR_TM_MASK;
++    helper_record_psr_bits(env);
++
++    if (tfilter.enable) {
++        if (cs->exception_index == EXCP_CSKY_FIQ || cs->exception_index >= 32) {
++            write_trace_8_24(INST_EXCP, 8, cs->exception_index, env->last_pc);
++        } else {
++            write_trace_8_24(INST_EXCP, 8, cs->exception_index, env->pc);
++        }
++    }
++    env->pc = csky_ldl_code_helper(env, env->cp0.vbr + cs->exception_index * 4);
++    /* check the AF and pc. */
++    if (unlikely((env->pc & 0x1) != af_bk)) {
++        if (env->features & (CPU_C807 | CPU_C810)) {
++            qemu_log_mask(CPU_LOG_EXEC,
++                          "11.epc:%x:env->regs[2] = 0x%x:%x:%x:%x\n",
++                          env->cp0.epc, env->regs[2], env->banked_regs[2],
++                          env->cp0.psr, env->cp0.epsr);
++            helper_switch_regs(env);
++            env->cp0.psr &= ~0x1;
++            env->cp0.psr |= (env->pc & 0x1) << 1;
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "Only CK610 CK807 CK810 have alternative registers");
++        }
++    }
++
++    helper_choose_sp(env);
++    env->pc &= ~0x1;
++    env->sce_condexec_bits_bk = env->sce_condexec_bits;
++    env->sce_condexec_bits = 1;
++    if (cs->exception_index == EXCP_CSKY_FIQ ||
++        cs->exception_index == EXCP_CSKY_IRQ ||
++        cs->exception_index > EXCP_CSKY_CPU_END)
++    {
++        env->intc_signals.vec_b = 0;
++        env->intc_signals.avec_b = 0;
++        env->intc_signals.int_b = 0;
++        env->intc_signals.fint_b = 0;
++    }
++    cs->exception_index = -1;
++}
++
++hwaddr csky_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
++{
++    CSKYCPU *cpu = CSKY_CPU(cs);
++    CPUCSKYState *env = &cpu->env;
++
++    hwaddr phys_addr;
++    int prot;
++
++    if (env->tlb_context->get_physical_address(env, &phys_addr,
++                                               &prot, addr, 0) != 0) {
++        return -1;
++    }
++    return phys_addr;
++}
++
++
++/*
++ * Port note: CPUClass no longer has do_interrupt. It moved to TCGCPUOps
++ * (csky_tcg_ops in cpu.c points at csky_cpu_do_interrupt() in this file),
++ * so the function is called directly. CSKY has only one implementation.
++ */
++bool csky_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
++{
++    CSKYCPU *cpu = CSKY_CPU(cs);
++    CPUCSKYState *env = &cpu->env;
++    bool next_tb = false;
++    if ((interrupt_request & CPU_INTERRUPT_HARD)
++        && cskycpu_need_respond_interrupts(env)) {
++        cs->exception_index = cskycpu_excp_from_sig(env);
++        csky_cpu_do_interrupt(cs);
++        next_tb = true;
++    }
++    return next_tb;
++}
++

@@ -1,0 +1,12 @@
+# build artifacts
+*.o
+*.elf
+*.bin
+*.map
+vd_safe
+vd_vuln
+*.dSYM/
+# third-party RTOS sources are supplied locally, never committed (see ucos3-qemu/vendor/README.md)
+ucos3-qemu/vendor/uC-OS3/
+ucos3-qemu/vendor/uC-CPU/
+ucos3-qemu/vendor/uC-LIB/
