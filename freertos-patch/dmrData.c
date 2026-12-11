@@ -1690,11 +1690,37 @@ dmrDataRxResult_t dmrDataRxBurst(const dmrBurst_t *burst)
 				int skip = (p->dpf == DMR_DPF_CONFIRMED) ? 2 : 0;
 				int len = burst->length - skip;
 
+#if defined(CONFIG_VULN_DEMO_REASSEMBLER) && CONFIG_VULN_DEMO_REASSEMBLER
+				// =====================================================================
+				// VULNERABILITY DEMONSTRATION BUILD -- NOT FOR RELEASE.
+				// Reproduces the stock Baofeng DM-32 ".032" firmware bug #2 (the DMR
+				// data-block reassembler reverse-engineered at copy site 0x03024fd8).
+				// The running reassembly offset `rxBytes` is accumulated from the
+				// number of data blocks the sender transmits but is NEVER bounded
+				// against the 612-byte reassembly buffer before the copy. An
+				// unauthenticated transmitter that is merely on-channel sends more
+				// rate-1/2 blocks than the buffer holds; `dst = &p->data[rxBytes]`
+				// then walks off the end of dmrDataRxPacket.data[DMR_DATA_MAX_PACKET]
+				// into adjacent memory, byte position chosen by the block count and
+				// byte content chosen by the block payload:
+				//   WRITE-WHERE = &p->data[0] + Sigma(block length)   (attacker picks)
+				//   WRITE-WHAT  = block payload                       (attacker picks)
+				// i.e. out-of-bounds write (CWE-787) -> write-what-where (CWE-123),
+				// the same class as the sibling HR-C6000 bug (GD-77/DM-1801).
+				// The SINGLE `(rxBytes + len) > DMR_DATA_MAX_PACKET` guard deleted
+				// here (see the #else) is the entire fix; shipping code keeps it.
+				if (len <= 0)
+				{
+					rxCollecting = false;
+					return DMR_DATA_RX_ERROR;
+				}
+#else
 				if ((len <= 0) || ((rxBytes + len) > DMR_DATA_MAX_PACKET))
 				{
 					rxCollecting = false;
 					return DMR_DATA_RX_ERROR;
 				}
+#endif
 
 				memcpy(&p->data[rxBytes], &burst->payload[skip], len);
 				rxBytes += len;
