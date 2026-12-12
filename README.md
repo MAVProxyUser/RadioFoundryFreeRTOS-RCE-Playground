@@ -56,6 +56,7 @@ docs/
   02-freertos-write-primitive.md   the gated patch + host ASan proof
   03-ucos3-weaponization.md   write -> fn-ptr/StkPtr -> shellcode -> (shimmed) TX, in QEMU
   04-rtos-split.md            FreeRTOS vs uC/OS-III, and why it matters to exploitation
+  05-mechanical-differences.md  ASCII memory maps: linear overflow (FreeRTOS) vs counter self-hijack (uC/OS-III)
 freertos-patch/
   dmrData.c.diff              one-site, CONFIG_VULN_DEMO_REASSEMBLER-gated patch
   dmrDataVulnDemoTest.c       host PoC driving the real reassembler

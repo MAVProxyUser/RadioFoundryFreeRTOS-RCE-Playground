@@ -46,3 +46,9 @@ When the earlier research re-modeled the primitives for FreeRTOS, it was proving
 against the open code — but the device-accurate exploit belongs on µC/OS-III. This split is
 deliberate so neither half overclaims: the FreeRTOS half never pretends to be RCE on the
 retail radio, and the µC/OS-III half is explicitly a validated model, not the retail image.
+
+For the concrete, address-level view of *how* the two diverge — ASCII memory maps of the
+reassembly object (counter adjacent to the buffer on µC/OS-III → self-hijack → arbitrary
+write; offset a separate static on FreeRTOS → linear write into the adjacent object), the
+shared 17-word CPU context frame, and the proof mapping — see
+[05-mechanical-differences.md](05-mechanical-differences.md).
