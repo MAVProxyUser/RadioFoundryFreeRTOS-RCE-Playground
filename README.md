@@ -17,26 +17,35 @@ copy off the end of the buffer, choosing both **where** (how many blocks) and **
 (the block payload). CWE-787 (OOB write) → CWE-123 (write-what-where). No pairing, no
 auth, no user interaction.
 
-## Why there are two halves (read this first)
+## Why there are three artifacts (read this first)
 
-The bug exists in two firmware families that run **different RTOSes**, and the two
-halves of this repo deliberately separate the *bug* from its *weaponization*:
+The bug exists in two firmware families that run **different RTOSes**. This repo
+deliberately separates the *bug* from its *weaponization*, and now carries a complete
+chain on **each** RTOS:
 
-| | `freertos-patch/` | `ucos3-qemu/` |
-|---|---|---|
-| Firmware | open **RadioFoundry / Open25** (DM-32) | model of stock Baofeng **DM-32 `.032`** |
-| RTOS | **FreeRTOS** | **µC/OS-III** |
-| Shows | the **write primitive** (OOB write) | the **full RCE chain** (write → PC control → code exec) |
-| Proof | host AddressSanitizer unit test | `qemu-system-cskyv2` end-to-end run |
-| Needs hardware? | no | no |
+| | `freertos-patch/` | `freertos-qemu/` | `ucos3-qemu/` |
+|---|---|---|---|
+| Firmware | open **RadioFoundry / Open25** (DM-32) | open **RadioFoundry** (DM-32) | model of stock Baofeng **DM-32 `.032`** |
+| RTOS | **FreeRTOS** | **FreeRTOS** | **µC/OS-III** |
+| Reassembler | the **real** `dmrData.c` | the **real** `dmrData.c` | faithful model |
+| Shows | the **write primitive** (OOB write) | **full chain** (write → fn-ptr hijack → code exec) | **full chain** (write → PC control → code exec) |
+| Proof | host AddressSanitizer unit test | `qemu-system-cskyv2 -M dm32` end-to-end | `qemu-system-cskyv2 -M dm32` end-to-end |
+| Needs hardware? | no | no | no |
 
 The open RadioFoundry reassembler is actually the **fixed** version — it keeps the one
-bounds check stock lacks. So the FreeRTOS half re-introduces that single missing check's
-absence (compile-time gated, off by default) to demonstrate the write primitive against
-*the latest open-source code*. The real radio runs **µC/OS-III**, so the weaponized RCE
-is demonstrated on a µC/OS-III proxy using that RTOS's own exploitation primitives
-(`OS_TCB.StkPtr` pivot, deferred-callback function pointers, no-NX executable RAM) — not
-a FreeRTOS re-model. See [`docs/04-rtos-split.md`](docs/04-rtos-split.md).
+bounds check stock lacks. Each FreeRTOS artifact re-introduces that single missing check's
+absence (compile-time gated, off by default) against *the latest open-source code*:
+`freertos-patch/` isolates the write primitive under ASan; `freertos-qemu/` carries it
+through to attacker code execution on a real FreeRTOS image. The retail radio runs
+**µC/OS-III**, so the same chain is also shown on a µC/OS-III proxy using that RTOS's own
+exploitation primitives (`OS_TCB.StkPtr` pivot, deferred-callback function pointers, no-NX
+executable RAM). See [`docs/04-rtos-split.md`](docs/04-rtos-split.md).
+
+One faithful difference is called out in both full-chain runs: in the open reassembler the
+running offset `rxBytes` is a **separate** static, so the overflow is a **linear** write
+into adjacent CPU-RAM, reaching an adjacent fn-ptr target — not the counter-self-hijack
+arbitrary write-what-where the stock memory layout enables. The write primitive and the
+control-flow hijack are identical; only the addressing differs.
 
 ## Layout
 
@@ -50,6 +59,10 @@ docs/
 freertos-patch/
   dmrData.c.diff              one-site, CONFIG_VULN_DEMO_REASSEMBLER-gated patch
   dmrDataVulnDemoTest.c       host PoC driving the real reassembler
+freertos-qemu/                FreeRTOS CK803S full-chain (real reassembler) on QEMU -M dm32
+  bsp/ src/ Makefile BUILD.md first-party glue (MIT)
+  vendor/                     RadioFoundry FreeRTOS port + FreeRTOS-Kernel subset (MIT, see VENDOR.md)
+  proofs/                     VULN (PWNED) and SAFE (rejected) run logs
 ucos3-qemu/                   uC/OS-III CK803S testbed (builds with csky-elf, runs on QEMU)
   src/ bsp/ host/ Makefile    first-party code (see BUILD.md; vendor/ RTOS not redistributed)
 proofs/
@@ -66,6 +79,13 @@ cd freertos-patch   # see 02-freertos-write-primitive.md for the exact clang lin
 # SAFE -> "PASS ... RX_ERROR";  VULN (-DCONFIG_VULN_DEMO_REASSEMBLER=1) -> ASan OOB WRITE
 ```
 
+**Full chain on FreeRTOS, real reassembler (no hardware):**
+```bash
+cd freertos-qemu    # self-contained (vendored MIT port+kernel); needs csky-elf + qemu-system-cskyv2
+make CSKY_GCC=/path/to/csky-elf-gcc QEMU=/path/to/qemu-system-cskyv2 run        # VULN -> PWNED
+make VULN=0 CSKY_GCC=... QEMU=... run                                           # SAFE -> rejected
+```
+
 **Full RCE on the µC/OS-III proxy (no hardware):**
 ```bash
 cd ucos3-qemu       # supply vendor/ (see vendor/README.md) + csky-elf + qemu-system-cskyv2
@@ -76,6 +96,12 @@ make && make run    # prints the PWNED chain; 'timeout' kills QEMU -> Error 124 
 
 - The host test proves the **write primitive** deterministically under ASan; it is not,
   by itself, RCE.
+- The FreeRTOS QEMU run (`freertos-qemu/`) demonstrates the **complete chain on the open
+  firmware's actual RTOS**, driving the **real** `dmrData.c`: the linear OOB write hijacks a
+  deferred-callback function pointer a genuine FreeRTOS task then calls (PC + argument
+  attacker-controlled). It is a linear overflow into an adjacent target, not the stock
+  layout's counter-self-hijack arbitrary write (see the note above); the measured overflow
+  distance is printed in the run.
 - The µC/OS-III QEMU run demonstrates the **complete chain** (arbitrary write → control
   of a called function pointer → injected-shellcode execution under no-NX, plus an EPC
   oracle showing the saved return address is attacker-controlled) on a faithful model of

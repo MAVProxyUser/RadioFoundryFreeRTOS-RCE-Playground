@@ -64,3 +64,15 @@ The write lands in the globals laid out right after `data[612]` — the write-wh
 primitive made visible. On a real device (no ASan redzones) it would keep writing into
 whatever the linker placed there; what that buys an attacker depends on the RTOS, which is
 the subject of [03-ucos3-weaponization.md](03-ucos3-weaponization.md).
+
+## On-target: the full chain on FreeRTOS in QEMU
+
+The host ASan test above proves the **write primitive** deterministically but stops at the
+redzone. [`../freertos-qemu/`](../freertos-qemu/) carries it all the way through on a real
+CK803S FreeRTOS image under `qemu-system-cskyv2 -M dm32`, using the **same real reassembler**:
+the linear overflow lands `&shellcode` on a deferred-callback fn-ptr (`g_defcb`, the FreeRTOS
+twin of the µC/OS-III target) that a genuine FreeRTOS task then calls — PC and argument both
+attacker-controlled. The SAFE (guarded) build rejects the identical train. See
+[`../freertos-qemu/BUILD.md`](../freertos-qemu/BUILD.md) and the captured
+`../freertos-qemu/proofs/` logs. This makes the FreeRTOS half parallel to the µC/OS-III half:
+both now have a complete arbitrary-write → control-flow-hijack run, not just the host primitive.
