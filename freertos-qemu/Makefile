@@ -21,6 +21,13 @@ ifeq ($(VULN),1)
 CFLAGS_VULN := -DCONFIG_VULN_DEMO_REASSEMBLER=1
 endif
 
+# EPC=1: the overflow writes an ARBITRARY attacker PC onto the hijacked fn-ptr;
+# the dispatch task's call faults there and the fault oracle proves EPC == injected.
+EPC ?= 0
+ifeq ($(EPC),1)
+CFLAGS_VULN += -DEPC_PROOF=1
+endif
+
 CFLAGS  := -mcpu=ck803 -Os -g -ffreestanding -fno-builtin -nostdlib \
            -fno-stack-protector -fcommon -Wall -Wno-unused-function \
            $(INCLUDES) $(CFLAGS_VULN)

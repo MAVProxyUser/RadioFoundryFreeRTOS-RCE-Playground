@@ -46,6 +46,26 @@ make CSKY_GCC=/path/to/csky-elf-gcc QEMU=/path/to/qemu-system-cskyv2 run
 
 # SAFE build (shipping bounds guard present) — the same train is rejected
 make VULN=0 CSKY_GCC=/path/to/csky-elf-gcc QEMU=/path/to/qemu-system-cskyv2 run
+
+# EPC/PC-control proof: the overflow writes an ARBITRARY attacker PC onto the
+# hijacked fn-ptr; the task's call faults there and the oracle reports EPC == it
+make EPC=1 CSKY_GCC=/path/to/csky-elf-gcc QEMU=/path/to/qemu-system-cskyv2 run
+```
+
+### PC-control (EPC) proof — `proofs/freertos-qemu-epc.log`
+
+Same chain, but instead of a valid `&shellcode`, the overflow writes an arbitrary
+attacker-chosen address (`0x77767574`) onto `g_defcb.fn`. When the dispatch task
+calls it, control transfers to that address, the CPU faults fetching there, and
+the fault oracle reports `EPC == 0x77767574` — i.e. **PC is whatever the attacker
+writes**. This is the FreeRTOS analogue of the µC/OS-III `bug#1` EPC proof (same
+injected value), and uses the same fault-capture oracle (`bsp/bsp.c:hrc_fault`):
+
+```
+[dispatch] g_defcb.fn CHANGED under me: 0x77767574  (was benign 0x03004678)
+########## CPU FAULT (crash-capture oracle) ##########
+  vec=0x00000002  (1=misalign 2=access 3=divz 4=illegal 5=priv)
+  EPC=0x77767574  <- faulting PC = value that landed on the saved return address
 ```
 
 (`QBIOS=/path/to/qemu/pc-bios` if your QEMU needs `-L`. The demo loops forever;
